@@ -171,8 +171,6 @@ class AdminBot:
     async def set_bot_menu(self):
         try:
             # Publish every command that is actually handled by handle_command().
-            # Keeping this list in sync prevents Telegram's menu from exposing
-            # dead/removed commands such as the old mass_refer/stop_ref entries.
             commands = [
                 BotCommand("start", "Open admin panel"),
                 BotCommand("admin", "Open admin panel"),
@@ -186,6 +184,8 @@ class AdminBot:
                 BotCommand("settings", "Show settings"),
                 BotCommand("help", "Show all commands"),
                 BotCommand("message", "Send a message from accounts"),
+                BotCommand("mass_refer", "Open a referral link from accounts"),
+                BotCommand("stop_ref", "Stop the referral task"),
                 BotCommand("claim", "Send claim command"),
                 BotCommand("cancel", "Cancel active operation"),
                 BotCommand("random", "Randomize schedules"),
@@ -657,6 +657,56 @@ class AdminBot:
         except asyncio.CancelledError: pass
         except Exception as e: await self.reply(chat_id, f"{E_ERR} Error: {str(e)}")
 
+
+    async def execute_mass_refer(self, chat_id: int, link: str, count: int) -> None:
+        """Open a referral link from the visible accounts, one by one.
+
+        Supported links:
+        - https://t.me/<bot>?start=<code>  -> sends "/start <code>" to the bot
+        - https://t.me/+<hash> or joinchat -> joins the group/channel
+        - https://t.me/<username> or @name -> joins the channel/group
+        """
+        try:
+            my_accounts = self.get_visible_accounts(chat_id)
+            if not my_accounts: await self.reply(chat_id, f"{E_ERR} No accounts available."); return
+            random.shuffle(my_accounts); selected_accounts = my_accounts[:count]
+            await self.reply(chat_id, f"{E_LINK} Initiating Mass Refer...\nTarget: {link}\n{E_USER} Total Accounts to be used: {len(selected_accounts)}")
+            success_count = 0
+            for i, acc in enumerate(selected_accounts):
+                if chat_id not in self.active_tasks: return
+                if i > 0: await asyncio.sleep(random.randint(15, 45))
+                try:
+                    raw = self.store.raw_account(acc["id"])
+                    if not raw: continue
+                    client = TelegramClient(StringSession(raw["session_string"]), self.api_id, self.api_hash, device_model="iPhone 15 Pro Max", system_version="iOS 17.5", app_version="10.14.1")
+                    await client.connect()
+                    if await client.is_user_authorized():
+                        target = link.strip()
+                        if "joinchat/" in target or "t.me/+" in target:
+                            hash_str = target.split("+")[-1] if "+" in target else target.split("joinchat/")[-1].strip("/")
+                            await client(ImportChatInviteRequest(hash_str.split('?')[0]))
+                        elif "t.me/" in target or target.startswith("@"):
+                            path = target.split("t.me/")[-1] if "t.me/" in target else target
+                            username, _, query = path.partition("?")
+                            username = username.strip("/").replace("@", "")
+                            start_code = ""
+                            for part in query.split("&"):
+                                if part.startswith("start="): start_code = part[len("start="):]
+                            if start_code:
+                                await client.send_message(username, f"/start {start_code}")
+                            else:
+                                await client(JoinChannelRequest(username))
+                        else:
+                            raise ValueError("Unsupported link. Send a t.me referral/invite link.")
+                        success_count += 1; await self.reply(chat_id, f"{E_CHK} Referred from: {acc['label']}")
+                    await client.disconnect()
+                except asyncio.CancelledError: raise
+                except Exception as e: await self.reply(chat_id, f"{E_ERR} Failed from {acc['label']}: {str(e)}")
+            if chat_id in self.active_tasks: del self.active_tasks[chat_id]
+            await self.reply(chat_id, f"{E_CHK} Refer Finished! Successfully done from {success_count}/{len(selected_accounts)} accounts.")
+        except asyncio.CancelledError: pass
+        except Exception as e: await self.reply(chat_id, f"{E_ERR} Error: {str(e)}")
+
     async def handle_command(self, chat_id: int, text: str) -> None:
         command, _, args = text.partition(" "); command, args = command.lower(), args.strip()
         
@@ -669,6 +719,21 @@ class AdminBot:
         elif text == "Help" or command == "/help": await self.reply(chat_id, self.get_help_text(), main_keyboard()); return
 
         try:
+            if chat_id in REFER_STATE:
+                state = REFER_STATE[chat_id]
+                if text == "/cancel": del REFER_STATE[chat_id]; await self.reply(chat_id, f"{E_ERR} Cancelled.", main_keyboard()); return
+                if state["step"] == "waiting_link": state["link"] = text.strip(); state["step"] = "waiting_count"; await self.reply(chat_id, f"{E_CHK} Link set: {state['link']}\n\n{E_USER} Step 2: How many accounts should open this referral link? (Enter a number or 'all')"); return
+                elif state["step"] == "waiting_count":
+                    count_str = text.strip().lower(); total_visible = len(self.get_visible_accounts(chat_id))
+                    if count_str == 'all': count = total_visible
+                    else:
+                        try: count = int(count_str); count = min(count, total_visible)
+                        except ValueError: await self.reply(chat_id, f"{E_ERR} Enter a valid number, 'all', or /cancel"); return
+                    link = state["link"]; del REFER_STATE[chat_id]
+                    await self.reply(chat_id, f"{E_CHK} Setup Complete! Launching mass refer task to {count} accounts...")
+                    self.active_tasks[chat_id] = asyncio.create_task(self.execute_mass_refer(chat_id, link, count))
+                    return
+
             if chat_id in MESSAGE_STATE:
                 state = MESSAGE_STATE[chat_id]
                 if text == "/cancel": del MESSAGE_STATE[chat_id]; await self.reply(chat_id, f"{E_ERR} Cancelled.", main_keyboard()); return
@@ -690,6 +755,17 @@ class AdminBot:
                 await self.send_menu(chat_id)
             
             elif command == "/message": MESSAGE_STATE[chat_id] = {"step": "waiting_target"}; await self.reply(chat_id, f"{E_LINK} Step 1: Send the target Username or Group Link (e.g., @username or https://t.me/...)")
+            elif command == "/mass_refer":
+                if args:
+                    REFER_STATE[chat_id] = {"step": "waiting_count", "link": args.strip()}
+                    await self.reply(chat_id, f"{E_CHK} Link set: {args.strip()}\n\n{E_USER} How many accounts should open this referral link? (Enter a number or 'all')")
+                else:
+                    REFER_STATE[chat_id] = {"step": "waiting_link"}
+                    await self.reply(chat_id, f"{E_LINK} Step 1: Send the referral link (e.g., https://t.me/BotName?start=CODE or https://t.me/+invitehash)")
+            elif command == "/stop_ref":
+                if chat_id in REFER_STATE: del REFER_STATE[chat_id]
+                if chat_id in self.active_tasks: self.active_tasks[chat_id].cancel(); del self.active_tasks[chat_id]; await self.reply(chat_id, f"{E_ERR} Refer task stopped.", main_keyboard())
+                else: await self.reply(chat_id, f"{E_INFO} No refer task is running.", main_keyboard())
             elif command == "/claim":
                 if not args: await self.reply(chat_id, f"{E_ERR} Usage: <code>/claim MESSAGE</code>\nExample: <code>/claim /daily</code>", main_keyboard()); return
                 my_accounts = self.get_visible_accounts(chat_id)
